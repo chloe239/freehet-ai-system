@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>프리헷 AI 대응 지원 시스템 - 법적 방어 및 고객 케어</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@100;300;400;500;700;900&display=swap');
+        body { font-family: 'Noto Sans KR', sans-serif; }
+        .animate-in { animation: fadeIn 0.6s ease-out forwards; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        .loading-bar { height: 4px; background: #634832; width: 0%; transition: width 0.3s ease; }
+        @media print {
+            .no-print { display: none; }
+            body { background: white; }
+            .print-shadow { box-shadow: none !important; border: 1px solid #eee !important; }
+        }
+        /* 텍스트 영역 포커스 효과 */
+        textarea:focus { box-shadow: 0 0 0 2px rgba(99, 72, 50, 0.2); }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useRef, useEffect } = React;
+
+        const Icon = ({ name, size = 24, className = "" }) => {
+            const iconRef = useRef(null);
+            
+            useEffect(() => {
+                if (window.lucide && iconRef.current) {
+                    iconRef.current.innerHTML = '';
+                    const i = document.createElement('i');
+                    const kebabName = name.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+                    i.setAttribute('data-lucide', kebabName);
+                    i.style.width = `${size}px`;
+                    i.style.height = `${size}px`;
+                    i.className = className;
+                    iconRef.current.appendChild(i);
+                    window.lucide.createIcons();
+                }
+            }, [name, size, className]);
+
+            return <span ref={iconRef} className={`inline-flex items-center justify-center ${className}`} style={{ width: size, height: size }}></span>;
+        };
+
+        const App = () => {
+            const [step, setStep] = useState('input');
+            const [uploadedFiles, setUploadedFiles] = useState([]);
+            const [transcript, setTranscript] = useState('');
+            const [isDragging, setIsDragging] = useState(false);
+            const [analysisResult, setAnalysisResult] = useState(null);
+            const [loadingProgress, setLoadingProgress] = useState(0);
+            const [error, setError] = useState(null);
+            const fileInputRef = useRef(null);
+
+            // 중요: 배포 시에는 반드시 유효한 API 키를 여기에 입력해야 합니다.
+            // 외부 배포 서비스(Vercel 등) 사용 시 환경 변수 설정을 권장합니다.
+            const apiKey = ""; 
+            const LOGO_PATH = "프리헷-로고.png"; // 호스팅 서버에 이 파일이 있어야 합니다.
+            const COLORS = { primary: "#634832", accent: "#A68966", bg: "#FDFCFB" };
+
+            const handleFiles = (files) => {
+                if (!files || files.length === 0) return;
+                const newFiles = Array.from(files);
+                
+                // 파일 형식 및 크기 체크 (Gemini API는 보통 파일당 20MB 제한)
+                const validFiles = newFiles.filter(file => {
+                    const isValidSize = file.size < 20 * 1024 * 1024;
+                    return isValidSize;
+                });
+
+                if (validFiles.length !== newFiles.length) {
+                    showTemporaryError("일부 파일이 너무 큽니다(20MB 제한).");
+                }
+
+                setUploadedFiles(prev => [...prev, ...validFiles]);
+            };
+
+            const showTemporaryError = (msg) => {
+                setError(msg);
+                setTimeout(() => setError(null), 5000);
+            };
+
+            const removeFile = (index) => {
+                setUploadedFiles(prev => prev.filter((_, i) => i !== index));
+            };
+
+            const convertFileToBase64 = (file) => {
+                return new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(reader.result.split(',')[1]);
+                    reader.onerror = (e) => reject(new Error("파일 읽기 실패: " + file.name));
+                    reader.readAsDataURL(file);
+                });
+            };
+
+            // 네트워크 오류 및 사용량 초과에 대비한 재시도 로직
+            const fetchWithRetry = async (payload, retries = 5, backoff = 1000) => {
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+                
+                for (let i = 0; i < retries; i++) {
+                    try {
+                        const response = await fetch(url, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload)
+                        });
+
+                        if (response.ok) return await response.json();
+                        
+                        // 429: Rate Limit(사용량 초과), 5xx: Server Error
+                        if (response.status === 429 || response.status >= 500) {
+                            if (i === retries - 1) throw new Error("분석 서버 사용량이 일시적으로 초과되었습니다. 잠시 후 다시 시도해 주세요.");
+                            await new Promise(res => setTimeout(res, backoff));
+                            backoff *= 2;
+                            continue;
+                        }
+
+                        const errorData = await response.json();
+                        throw new Error(errorData.error?.message || "서버 응답 오류가 발생했습니다.");
+                    } catch (err) {
+                        if (i === retries - 1) throw err;
+                        await new Promise(res => setTimeout(res, backoff));
+                        backoff *= 2;
+                    }
+                }
+            };
+
+            const runAnalysis = async () => {
+                if (!apiKey) {
+                    setError("API 키가 설정되지 않았습니다. 코드 내부의 apiKey 변수를 확인하세요.");
+                    return;
+                }
+
+                if (uploadedFiles.length === 0 && !transcript.trim()) {
+                    setError("분석할 파일이나 텍스트를 입력해주세요.");
+                    return;
+                }
+                
+                setStep('analyzing');
+                setLoadingProgress(10);
+                setError(null);
+                
+                try {
+                    setLoadingProgress(30);
+                    // 파일들을 Base64로 변환하여 API 형식에 맞춤
+                    const fileParts = await Promise.all(uploadedFiles.map(async (file) => {
+                        const base64 = await convertFileToBase64(file);
+                        return {
+                            inlineData: {
+                                mimeType: file.type || "application/octet-stream",
+                                data: base64
+                            }
+                        };
+                    }));
+
+                    setLoadingProgress(50);
+
+                    const systemPrompt = `
+                        당신은 프리헷(FREEHET) 무인카페 본사 CS 전략 전문가입니다.
+                        제공된 데이터(음성/텍스트/이미지)를 기반으로 정밀 보고서를 작성하세요.
+
+                        [핵심 대응 및 법적 방어 로직]
+                        1. 법적 방어 (강경):
+                           - 외부 반출 증거 무효: 고객이 제시한 증거물은 이미 매장 외부로 반출되어 보관 과정에서의 외부 오염 가능성을 배제할 수 없습니다. 따라서 위생법상 법적 증거로서의 효력이 상실되었음을 안내하십시오.
+                           - 제품 무결성 강조: 매장에서 사용 중인 원재료의 최신 '제품 시험성적서'가 이상 없음을 강조하십시오.
+                           - 동일 사례 부재: 해당 시점 전후로 동일한 원재료에서 발생한 타 고객의 불만 접수가 없었음을 객관적 근거로 제시하십시오.
+
+                        2. 도의적 배려 (유연):
+                           - 법적 책임 소재는 없으나, 고객의 불편함에 대해 도의적인 책임을 다하기 위해 정식 '보험사' 사고 접수를 통한 절차를 안내하십시오.
+                           - 상황을 보험 처리로 일원화하여 조기 종결하는 전략을 취하십시오.
+
+                        반드시 아래 JSON 형식으로만 응답하세요:
+                        {
+                            "title": "CS 분석 및 전략 보고서 (법적 방어 강화형)",
+                            "priority": "긴급",
+                            "summary": "상황 요약",
+                            "firstResponse": ["정중한 도의적 사과", "시험성적서 이상 없음 전달", "동일 접수 건 부재 강조", "보험 접수 절차 안내"],
+                            "legalStrategy": "법적 방어 논리 요약",
+                            "solutions": ["증거 효력 안내 멘트", "성적서 무결성 안내 멘트", "보험 처리 종결 멘트"],
+                            "hqStrategy": "본사 전략 지침",
+                            "legalReference": "관련 법규 요약",
+                            "nextStep": "다음 조치 지침"
+                        }
+                    `;
+
+                    const payload = {
+                        contents: [{
+                            parts: [
+                                { text: `분석 대상 내용: ${transcript}` },
+                                ...fileParts
+                            ]
+                        }],
+                        systemInstruction: { parts: [{ text: systemPrompt }] },
+                        generationConfig: { responseMimeType: "application/json" }
+                    };
+
+                    setLoadingProgress(70);
+                    const result = await fetchWithRetry(payload);
+
+                    setLoadingProgress(90);
+                    const rawText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+                    if (!rawText) throw new Error("서버에서 결과를 가져오지 못했습니다.");
+                    
+                    const data = JSON.parse(rawText);
+                    setAnalysisResult(data);
+                    setStep('result');
+                } catch (err) {
+                    console.error("Analysis Error:", err);
+                    setError(err.message || "분석 중 오류가 발생했습니다.");
+                    setStep('input');
+                } finally {
+                    setLoadingProgress(0);
+                }
+            };
+
+            return (
+                <div className="min-h-screen" style={{ backgroundColor: COLORS.bg, color: COLORS.primary }}>
+                    <nav className="bg-white border-b border-stone-200 px-6 py-4 flex justify-between items-center sticky top-0 z-50 shadow-sm no-print">
+                        <div className="flex items-center gap-4">
+                            <img src={LOGO_PATH} alt="FREEHET" className="h-10 w-auto object-contain" 
+                                 onError={(e) => { e.target.style.display='none'; e.target.nextSibling.style.display='block'; }} />
+                            <div className="h-5 w-[1px] bg-stone-200 ml-2 hidden md:block"></div>
+                            <span className="text-[10px] font-bold text-stone-400 tracking-widest uppercase italic hidden md:block">HQ Legal-CS Division</span>
+                        </div>
+                        {step === 'result' && (
+                            <button onClick={() => setStep('input')} className="text-xs font-bold text-stone-400 hover:text-stone-800 transition-colors flex items-center gap-1 no-print">
+                                <Icon name="ArrowLeft" size={14} /> 새로 분석하기
+                            </button>
+                        )}
+                    </nav>
+
+                    <main className="max-w-6xl mx-auto p-6 md:p-12">
+                        {step === 'input' && (
+                            <div className="space-y-12 animate-in">
+                                <header className="max-w-3xl">
+                                    <h1 className="text-4xl md:text-5xl font-black tracking-tighter leading-tight italic uppercase">
+                                        Defense & Care<br/>Master Strategy
+                                    </h1>
+                                    <p className="text-stone-500 mt-6 font-bold text-lg leading-relaxed">
+                                        법적 근거로 무장한 <span className="text-[#A68966]">확실한 종결 전략</span>. <br/>
+                                        반복되는 컴플레인을 차단하고 본사의 원칙을 고수합니다.
+                                    </p>
+                                </header>
+
+                                <div className="grid grid-cols-1 lg:grid-cols-3 gap-10">
+                                    <div className="lg:col-span-2 space-y-8">
+                                        <div className="bg-white rounded-[40px] p-8 shadow-xl border border-stone-100">
+                                            <h3 className="font-black text-xl flex items-center gap-3 italic mb-8">
+                                                <Icon name="Database" size={22} className="text-[#634832]" /> 컴플레인 데이터 입력
+                                            </h3>
+
+                                            <div 
+                                                onClick={() => fileInputRef.current.click()}
+                                                onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
+                                                onDragLeave={() => setIsDragging(false)}
+                                                onDrop={(e) => { 
+                                                    e.preventDefault(); 
+                                                    setIsDragging(false); 
+                                                    handleFiles(e.dataTransfer.files); 
+                                                }}
+                                                className={`border-2 border-dashed rounded-[32px] p-10 text-center cursor-pointer transition-all ${
+                                                    isDragging ? 'border-[#634832] bg-stone-50 shadow-inner' : 'border-stone-200 hover:border-[#634832]'
+                                                }`}
+                                            >
+                                                <input 
+                                                    type="file" 
+                                                    ref={fileInputRef} 
+                                                    className="hidden" 
+                                                    multiple 
+                                                    onChange={(e) => handleFiles(e.target.files)} 
+                                                />
+                                                <div className="space-y-4">
+                                                    <div className="w-16 h-16 bg-stone-100 rounded-full flex items-center justify-center mx-auto">
+                                                        <Icon name="UploadCloud" size={28} className="text-[#634832]" />
+                                                    </div>
+                                                    <div>
+                                                        <p className="font-bold text-stone-600 italic">증거자료(녹취, 사진)를 이곳에 끌어다 놓으세요</p>
+                                                        <p className="text-xs text-stone-400 mt-1">또는 클릭하여 파일 선택 (최대 20MB)</p>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {uploadedFiles.length > 0 && (
+                                                <div className="mt-8 space-y-3">
+                                                    <p className="text-xs font-black text-stone-400 uppercase tracking-widest italic">Uploaded Assets ({uploadedFiles.length})</p>
+                                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                                        {uploadedFiles.map((file, idx) => (
+                                                            <div key={idx} className="flex items-center justify-between p-4 bg-stone-50 rounded-2xl border border-stone-100 group">
+                                                                <div className="flex items-center gap-3 overflow-hidden">
+                                                                    <Icon name={file.type.includes('image') ? 'Image' : file.type.includes('audio') ? 'Mic' : 'File'} size={18} className="text-[#A68966]" />
+                                                                    <span className="truncate text-sm font-bold text-stone-600">{file.name}</span>
+                                                                </div>
+                                                                <button onClick={(e) => { e.stopPropagation(); removeFile(idx); }} className="p-1 hover:text-red-500 transition-colors">
+                                                                    <Icon name="X" size={16} />
+                                                                </button>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                </div>
+                                            )}
+
+                                            <div className="mt-8">
+                                                <label className="text-xs font-black text-stone-400 uppercase mb-3 block italic tracking-widest">Case Description</label>
+                                                <textarea 
+                                                    value={transcript}
+                                                    onChange={(e) => setTranscript(e.target.value)}
+                                                    placeholder="고객의 주장 내용, 임신 가능성 여부 등 상세 정황을 입력하세요."
+                                                    className="w-full h-32 bg-stone-50 border border-stone-200 rounded-2xl p-5 outline-none focus:border-[#634832] transition-all font-medium text-sm resize-none"
+                                                />
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <div className="lg:col-span-1">
+                                        <div className="bg-[#634832] rounded-[40px] p-8 text-white h-full flex flex-col justify-between shadow-2xl relative overflow-hidden">
+                                            <div className="relative z-10">
+                                                <Icon name="ShieldCheck" size={40} className="mb-6 text-[#A68966]" />
+                                                <h2 className="text-3xl font-black italic tracking-tighter uppercase">Legal Defense</h2>
+                                                <p className="mt-6 text-stone-300 text-sm leading-relaxed font-medium">
+                                                    성분검사 효력 상실 논리와<br/>
+                                                    시험성적서 무결성을 활용한<br/>
+                                                    '방어형 종결 보고서'를 생성합니다.
+                                                </p>
+                                            </div>
+                                            <button 
+                                                onClick={runAnalysis}
+                                                disabled={uploadedFiles.length === 0 && !transcript.trim()}
+                                                className="w-full py-6 bg-[#A68966] rounded-2xl font-black text-lg mt-10 hover:bg-[#8e7456] transition-all shadow-xl disabled:opacity-50 disabled:cursor-not-allowed z-10"
+                                            >
+                                                전략 분석 실행
+                                            </button>
+                                            <div className="absolute -bottom-10 -right-10 opacity-10">
+                                                <Icon name="Scale" size={200} />
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                                {error && <div className="p-6 bg-red-50 text-red-600 rounded-[32px] text-center font-bold border border-red-100 animate-in">{error}</div>}
+                            </div>
+                        )}
+
+                        {step === 'analyzing' && (
+                            <div className="py-40 text-center animate-in">
+                                <div className="relative inline-block">
+                                    <Icon name="Gavel" size={64} className="text-[#A68966] animate-pulse mb-8" />
+                                    <div className="absolute inset-0 bg-[#A68966]/20 blur-2xl rounded-full"></div>
+                                </div>
+                                <h2 className="text-3xl font-black italic uppercase tracking-tighter">Validating Legal Logic...</h2>
+                                <p className="text-stone-400 font-bold mt-2">법리적 근거와 대응 시나리오를 구축 중입니다</p>
+                                <div className="max-w-md mx-auto mt-12 bg-stone-200 rounded-full h-1.5 overflow-hidden">
+                                    <div className="loading-bar" style={{ width: `${loadingProgress}%` }}></div>
+                                </div>
+                            </div>
+                        )}
+
+                        {step === 'result' && analysisResult && (
+                            <div className="animate-in space-y-8 pb-20">
+                                <div className="flex flex-col md:flex-row justify-between items-start md:items-end gap-4 no-print">
+                                    <div>
+                                        <span className="text-xs font-black text-[#A68966] uppercase tracking-widest block mb-2">CS Defense Report</span>
+                                        <h2 className="text-3xl md:text-4xl font-black tracking-tighter italic">{analysisResult.title}</h2>
+                                    </div>
+                                    <div className="flex gap-2 w-full md:w-auto">
+                                        <button onClick={() => window.print()} className="flex-1 md:flex-none px-8 py-4 bg-[#634832] text-white rounded-2xl font-black flex items-center justify-center gap-2 shadow-lg hover:bg-black transition-all">
+                                            <Icon name="Printer" size={18} /> 보고서 인쇄
+                                        </button>
+                                    </div>
+                                </div>
+
+                                <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                                    <div className="lg:col-span-2 space-y-8">
+                                        <div className="bg-white p-6 md:p-10 rounded-[40px] shadow-lg border border-stone-100 print-shadow">
+                                            <h3 className="text-xl font-black mb-6 flex items-center gap-3 italic text-red-700">
+                                                <Icon name="ShieldAlert" /> 법적 방어 핵심 포인트 (강경 대응)
+                                            </h3>
+                                            <div className="p-6 md:p-8 bg-red-50/30 rounded-3xl border-l-[8px] border-l-red-600 font-bold text-stone-800 leading-relaxed text-lg">
+                                                {analysisResult.legalStrategy}
+                                            </div>
+                                        </div>
+
+                                        <div className="bg-[#FFFDFB] p-6 md:p-10 rounded-[40px] shadow-lg border border-[#A68966]/20 print-shadow">
+                                            <h3 className="text-xl font-black mb-8 flex items-center gap-3 italic text-[#634832]">
+                                                <Icon name="MessageSquareText" /> 원스탑 방어용 핵심 멘트 (종결형)
+                                            </h3>
+                                            <div className="space-y-6">
+                                                {analysisResult.solutions.map((s, i) => (
+                                                    <div key={i} className="relative p-6 md:p-8 bg-white rounded-3xl border border-stone-100 shadow-sm">
+                                                        <div className="absolute -top-3 left-8 px-4 py-1 bg-[#634832] text-white text-[10px] font-black uppercase rounded-full tracking-widest">Script {i+1}</div>
+                                                        <p className="font-bold text-stone-800 text-lg md:text-xl leading-relaxed whitespace-pre-wrap">"{s}"</p>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+
+                                        <div className="bg-stone-50 p-6 md:p-10 rounded-[40px] border border-stone-200">
+                                            <h3 className="text-lg font-black mb-6 flex items-center gap-2 italic">
+                                                <Icon name="CheckCircle2" size={20} className="text-[#A68966]" /> 현장 상황 관리 가이드
+                                            </h3>
+                                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                                {analysisResult.firstResponse.map((r, i) => (
+                                                    <div key={i} className="flex items-start gap-3 p-4 bg-white rounded-2xl border border-stone-100 font-bold text-sm text-stone-600">
+                                                        <Icon name="ChevronRight" size={16} className="text-[#A68966] mt-1 shrink-0" /> {r}
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <div className="space-y-8">
+                                        <div className="bg-[#634832] p-8 md:p-10 rounded-[40px] text-white shadow-xl relative overflow-hidden">
+                                            <h4 className="font-black text-xs text-white/40 uppercase mb-8 tracking-widest relative z-10">Strategic Logic</h4>
+                                            <p className="text-lg font-bold leading-relaxed mb-8 text-stone-200 italic relative z-10">
+                                                {analysisResult.hqStrategy}
+                                            </p>
+                                            <div className="p-6 bg-white/5 rounded-3xl border border-white/10 text-sm relative z-10">
+                                                <span className="text-white/40 block mb-2 font-black uppercase tracking-tighter">Legal Reference Summary</span>
+                                                <p className="font-bold text-stone-300 leading-relaxed">{analysisResult.legalReference}</p>
+                                            </div>
+                                        </div>
+
+                                        <div className="bg-[#A68966] p-8 md:p-10 rounded-[40px] text-white shadow-xl">
+                                            <h4 className="font-black text-xs text-white/60 uppercase mb-6 tracking-widest italic">Final Directive</h4>
+                                            <p className="text-2xl font-black leading-tight italic">
+                                                "{analysisResult.nextStep}"
+                                            </p>
+                                        </div>
+
+                                        <div className="p-8 border border-dashed border-stone-300 rounded-[40px] text-stone-400 font-bold text-[10px] leading-relaxed text-center italic uppercase tracking-widest">
+                                            This analysis is generated by FREEHET HQ AI for internal strategic use only.
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+                    </main>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
